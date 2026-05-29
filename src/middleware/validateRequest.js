@@ -43,7 +43,9 @@ export const validateRequest = (schemas = {}) => {
           errors: formatIssues(parsed.error.issues),
         });
       }
-      req.query = parsed.data;
+
+      // Preserve validated query in a stable place even when req.query is getter-only.
+      req.validatedQuery = parsed.data;
     }
 
     return next();

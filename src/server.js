@@ -1,4 +1,5 @@
 import express from "express";
+import http from "http";
 import cookieParser from "cookie-parser";
 //import moviesRoute from "./routes/moviesRoute.js";
 import { connectDb, disconnectDb } from "./config/db.js";
@@ -17,7 +18,13 @@ import aiRoutes from "./routes/aiRoutes.js";
 import techStackRoutes from "./routes/techStackRoutes.js";
 import customTrackRoutes from "./routes/customTrackRoutes.js";
 import jobMarketRoutes from "./routes/jobMarketRoutes.js";
+import chatRoutes from "./routes/chatRoutes.js";
+import { initSocketServer } from "./realtime/socketServer.js";
 import { testConnection } from "./controllers/testController.js";
+import {
+    startReadinessSnapshotScheduler,
+    stopReadinessSnapshotScheduler,
+} from "./services/readinessService.js";
 config()
 connectDb();
 
@@ -41,17 +48,17 @@ const limiter = rateLimit({
 });
 app.use("/api/", limiter);
 
-const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: Number(process.env.AUTH_RATE_LIMIT_MAX || 20),
-    message: "Too many authentication attempts. Please try again later.",
-});
-
 app.use(
   cors({
         origin: (origin, callback) => {
+            const isLocalDevOrigin =
+                typeof origin === "string" &&
+                process.env.NODE_ENV !== "production" &&
+                (/^http:\/\/localhost:\d+$/i.test(origin) ||
+                    /^http:\/\/127\.0\.0\.1:\d+$/i.test(origin));
+
             // Allow same-origin server calls and non-browser clients that omit Origin.
-            if (!origin || allowedOrigins.includes(origin)) {
+            if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin) {
                 return callback(null, true);
             }
 
@@ -69,7 +76,7 @@ app.use(
 );
 app.use(cookieParser());
 
-app.use("/auth", authLimiter, authRoutes);
+app.use("/auth", authRoutes);
 app.use("/api/interns", internRoutes);
 app.use("/api/tracks", trackRoutes);
 app.use("/api/submissions", submissionRoutes);
@@ -80,6 +87,7 @@ app.use("/api/ai", aiRoutes);
 app.use("/api/tech-stack", techStackRoutes);
 app.use("/api/custom-tracks", customTrackRoutes);
 app.use("/api/job-market", jobMarketRoutes);
+app.use("/api/chat", chatRoutes);
 
 // Test endpoint for debugging
 app.get("/api/test", testConnection);
@@ -102,8 +110,16 @@ app.use((err, req, res, next) => {
     });
 });
 
-const server = app.listen(PORT, () => {
+const httpServer = http.createServer(app);
+
+initSocketServer({
+    httpServer,
+    allowedOrigins,
+});
+
+const server = httpServer.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
+    startReadinessSnapshotScheduler();
 });
 
 export default server;
@@ -111,6 +127,7 @@ export default server;
 //handle unhandled promise rejections
 process.on("unhandledRejection", async (error) => {
     console.log(`Error: ${error.message}`);
+    stopReadinessSnapshotScheduler();
     server.close(async () => {
         await disconnectDb();
         process.exit(1);
@@ -120,6 +137,7 @@ process.on("unhandledRejection", async (error) => {
 //handle uncaught exceptions
 process.on("uncaughtException", async (error) => {
     console.log(`Error: ${error.message}`);
+    stopReadinessSnapshotScheduler();
     server.close(async () => {
         await disconnectDb();
         process.exit(1);
@@ -129,6 +147,7 @@ process.on("uncaughtException", async (error) => {
 //handle uncaught exceptions
 process.on("SIGINT", async (error) => {
     console.log("SIGINT signal received. Shutting down gracefully");
+    stopReadinessSnapshotScheduler();
     server.close(async () => {
         await disconnectDb();
         process.exit(0);

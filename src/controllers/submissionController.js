@@ -1,6 +1,7 @@
 import { prisma } from "../config/db.js";
-import { createNotification } from "../utils/notify.js";
 import { sendSuccess, sendBadRequest, sendNotFound, sendError } from "../utils/response.js";
+import { reviewSubmissionWorkflow } from "../services/submissionWorkflowService.js";
+import { ensureSubmissionThreadRoom } from "../services/chat/chatService.js";
 
 const normalizeGithubUrl = (url) => {
   if (!url || typeof url !== "string") {
@@ -38,7 +39,7 @@ export const submitTask = async (req, res) => {
     const normalizedGithubUrl = normalizeGithubUrl(githubUrl);
 
     if (!normalizedGithubUrl) {
-      return res.status(400).json({ message: "Please provide a valid GitHub repository URL" });
+      return sendBadRequest(res, "Please provide a valid GitHub repository URL");
     }
 
     // check if task exists
@@ -47,7 +48,7 @@ export const submitTask = async (req, res) => {
     });
 
     if (!task) {
-      return res.status(404).json({ message: "Task not found" });
+      return sendNotFound(res, "Task not found");
     }
 
     // prevent duplicate submission
@@ -61,9 +62,7 @@ export const submitTask = async (req, res) => {
     });
 
     if (existing) {
-      return res.status(400).json({
-        message: "Already submitted. Use update instead.",
-      });
+      return sendBadRequest(res, "Already submitted. Use update instead.");
     }
 
     const submission = await prisma.submission.create({
@@ -75,10 +74,15 @@ export const submitTask = async (req, res) => {
       },
     });
 
-    res.status(201).json({ success: true, data: submission });
+    await ensureSubmissionThreadRoom({
+      submissionId: submission.id,
+      actor: req.user,
+    });
+
+    return sendSuccess(res, submission, "Task submitted", 201);
   } catch (err) {
     console.error("Error submitting task:", err);
-    res.status(500).json({ success: false, message: "Failed to submit task" });
+    return sendError(res, "Failed to submit task");
   }
 };
 
@@ -92,7 +96,7 @@ export const updateSubmission = async (req, res) => {
     const normalizedGithubUrl = normalizeGithubUrl(githubUrl);
 
     if (!normalizedGithubUrl) {
-      return res.status(400).json({ message: "Please provide a valid GitHub repository URL" });
+      return sendBadRequest(res, "Please provide a valid GitHub repository URL");
     }
 
     const submission = await prisma.submission.findUnique({
@@ -105,9 +109,7 @@ export const updateSubmission = async (req, res) => {
     });
 
     if (!submission) {
-      return res.status(404).json({
-        message: "Submission not found",
-      });
+      return sendNotFound(res, "Submission not found");
     }
 
     const updated = await prisma.submission.update({
@@ -119,10 +121,10 @@ export const updateSubmission = async (req, res) => {
       },
     });
 
-    res.status(200).json({ success: true, data: updated });
+    return sendSuccess(res, updated, "Submission updated");
   } catch (err) {
     console.error("Error updating submission:", err);
-    res.status(500).json({ success: false, message: "Failed to update submission" });
+    return sendError(res, "Failed to update submission");
   }
 };
 
@@ -139,10 +141,10 @@ export const getMySubmissions = async (req, res) => {
       },
     });
 
-    res.status(200).json({ success: true, data: submissions });
+    return sendSuccess(res, submissions, "Submissions loaded");
   } catch (err) {
     console.error("Error loading submissions:", err);
-    res.status(500).json({ success: false, message: "Failed to load submissions" });
+    return sendError(res, "Failed to load submissions");
   }
 };
 
@@ -153,151 +155,23 @@ export const reviewSubmission = async (req, res) => {
   try {
     const { id } = req.params;
     const { status, feedback } = req.body;
+    const actorUserId = req.user?.id;
 
-    const submission = await prisma.submission.update({
-      where: { id },
-      data: { status, feedback },
+    const submission = await reviewSubmissionWorkflow({
+      submissionId: id,
+      status,
+      feedback,
+      actorUserId,
     });
-    await createNotification({
-  userId: submission.internId,
-  title: "Submission Reviewed",
-  message:
-    status === "APPROVED"
-      ? "Your task has been approved 🎉"
-      : "Your task was rejected. Check feedback.",
-});
-    // ✅ Handle rejected tasks - ensure they don't unlock next tasks
-    if (status === "REJECTED") {
-      const { taskId, internId } = submission;
-      
-      // Ensure rejected task is not marked as completed
-      await prisma.taskProgress.upsert({
-        where: {
-          taskId_internId: {
-            taskId,
-            internId,
-          },
-        },
-        update: {
-          isCompleted: false, // Ensure not completed
-        },
-        create: {
-          taskId,
-          internId,
-          isUnlocked: true, // Keep it unlocked for resubmission
-          isCompleted: false, // Ensure not completed
-        },
-      });
-    }
 
-    // ✅ ONLY proceed if approved
-    if (status === "APPROVED") {
-      const { taskId, internId } = submission;
-
-      // mark current task completed
-      await prisma.taskProgress.upsert({
-        where: {
-          taskId_internId: {
-            taskId,
-            internId,
-          },
-        },
-        update: {
-          isCompleted: true,
-        },
-        create: {
-          taskId,
-          internId,
-          isUnlocked: true,
-          isCompleted: true,
-        },
-      });
-
-      // find next task
-      const currentTask = await prisma.task.findUnique({
-        where: { id: taskId },
-        include: { module: true },
-      });
-
-      // next task in same module
-      const nextTask = await prisma.task.findFirst({
-        where: {
-          moduleId: currentTask.moduleId,
-          order: {
-            gt: currentTask.order,
-          },
-        },
-        orderBy: { order: "asc" },
-      });
-
-      if (nextTask) {
-        await prisma.taskProgress.upsert({
-          where: {
-            taskId_internId: {
-              taskId: nextTask.id,
-              internId,
-            },
-          },
-          update: { isUnlocked: true },
-          create: {
-            taskId: nextTask.id,
-            internId,
-            isUnlocked: true,
-          },
-        });
-        
-         await createNotification({
-    userId: internId,
-    title: "New Task Unlocked 🚀",
-    message: `New task available: ${nextTask.title}`,
-            });
-
-      } else {
-        // move to next module
-        const nextModule = await prisma.module.findFirst({
-          where: {
-            trackId: currentTask.module.trackId,
-            order: {
-              gt: currentTask.module.order,
-            },
-          },
-          orderBy: { order: "asc" },
-          include: {
-            tasks: {
-              orderBy: { order: "asc" },
-            },
-          },
-        });
-
-        if (nextModule && nextModule.tasks.length > 0) {
-          const firstTask = nextModule.tasks[0];
-
-          await prisma.taskProgress.upsert({
-            where: {
-              taskId_internId: {
-                taskId: firstTask.id,
-                internId,
-              },
-            },
-            update: { isUnlocked: true },
-            create: {
-              taskId: firstTask.id,
-              internId,
-              isUnlocked: true,
-            },
-          });
-          await createNotification({
-    userId: internId,
-    title: "New Module Unlocked 🎯",
-    message: `You can now start: ${firstTask.title}`,
-  });
-        }
-      }
-    }
-
-    res.json({ success: true, data: submission });
+    return sendSuccess(res, submission, "Submission reviewed");
   } catch (err) {
     console.error("Error reviewing submission:", err);
-    res.status(500).json({ success: false, message: "Failed to review submission" });
+
+    if (err?.code === "P2025") {
+      return sendNotFound(res, "Submission not found");
+    }
+
+    return sendError(res, "Failed to review submission");
   }
 };

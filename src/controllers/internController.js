@@ -199,6 +199,7 @@ progressRecords.forEach((p) => {
 
     let totalTasks = 0;
     let completedTasks = 0;
+    let canUnlockCurrentTask = true;
 
     // 4. Build response
     const modules = intern.track.modules.map((module) => {
@@ -211,18 +212,27 @@ progressRecords.forEach((p) => {
 
         if (submission) {
           status = submission.status;
-          if (status === "APPROVED") completedTasks++;
         }
 
         const progress = progressMap[task.id];
+
+        const isCompleted = Boolean(progress?.isCompleted) || status === "APPROVED";
+        const isUnlocked = Boolean(progress?.isUnlocked) || canUnlockCurrentTask || isCompleted;
+
+        if (isCompleted) {
+          completedTasks++;
+        }
+
+        // Unlock strictly follows sequential completion: current approved/completed unlocks the next task.
+        canUnlockCurrentTask = isCompleted;
 
         return {
           id: task.id,
           title: task.title,
           description: task.description,
 
-          isUnlocked: progress?.isUnlocked || false,
-          isCompleted: progress?.isCompleted || false,
+          isUnlocked,
+          isCompleted,
 
           status,
           submission: submission || null,
